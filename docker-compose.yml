@@ -1,0 +1,159 @@
+name: ai-lab
+
+services:
+  # ─────────────────────────────────────────────
+  # 1) Ollama : 로컬 LLM 서빙 (Llama 3.3, Qwen 3, Gemma 3 등)
+  # ─────────────────────────────────────────────
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      - OLLAMA_KEEP_ALIVE=24h
+      - OLLAMA_HOST=0.0.0.0
+    restart: unless-stopped
+    # GPU 사용시 아래 주석 해제 (NVIDIA Container Toolkit 필요)
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  # ─────────────────────────────────────────────
+  # 2) Open WebUI : ChatGPT 스타일 UI (Ollama 연결)
+  # ─────────────────────────────────────────────
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    ports:
+      - "3000:8080"
+    volumes:
+      - open_webui_data:/app/backend/data
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - WEBUI_SECRET_KEY=change-me-to-random-string
+      - ENABLE_RAG_WEB_SEARCH=true
+    depends_on:
+      - ollama
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────
+  # 3) Qdrant : 벡터 DB (RAG용)
+  # ─────────────────────────────────────────────
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: qdrant
+    ports:
+      - "6333:6333"   # HTTP API / Dashboard
+      - "6334:6334"   # gRPC
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────
+  # 4) PostgreSQL + pgvector : RDB + 벡터 (LangFuse, n8n 백엔드)
+  # ─────────────────────────────────────────────
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: postgres
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=ai
+      - POSTGRES_PASSWORD=ai_password
+      - POSTGRES_DB=ai_lab
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-db:/docker-entrypoint-initdb.d
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────
+  # 5) LiteLLM : 100+ LLM을 OpenAI 호환 API로 통합
+  # ─────────────────────────────────────────────
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    container_name: litellm
+    ports:
+      - "4000:4000"
+    environment:
+      - LITELLM_MASTER_KEY=sk-master-1234
+      - DATABASE_URL=postgresql://ai:ai_password@postgres:5432/litellm
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml
+    command: --config /app/config.yaml --port 4000
+    depends_on:
+      - postgres
+      - ollama
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────
+  # 6) Langfuse : LLM 관측/추적/평가 (필수 도구)
+  # ─────────────────────────────────────────────
+  langfuse:
+    image: langfuse/langfuse:2
+    container_name: langfuse
+    ports:
+      - "3001:3000"
+    environment:
+      - DATABASE_URL=postgresql://ai:ai_password@postgres:5432/langfuse
+      - NEXTAUTH_SECRET=change-me-langfuse-secret
+      - SALT=change-me-salt
+      - NEXTAUTH_URL=http://localhost:3001
+      - TELEMETRY_ENABLED=false
+    depends_on:
+      - postgres
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────
+  # 7) n8n : AI 워크플로우 자동화 (LangChain 노드 내장)
+  # ─────────────────────────────────────────────
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: n8n
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_HOST=localhost
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_DATABASE=n8n
+      - DB_POSTGRESDB_USER=ai
+      - DB_POSTGRESDB_PASSWORD=ai_password
+      - N8N_SECURE_COOKIE=false
+    volumes:
+      - n8n_data:/home/node/.n8n
+    depends_on:
+      - postgres
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────
+  # 8) Jupyter : Python 실험 환경 (LangChain, LlamaIndex 등)
+  # ─────────────────────────────────────────────
+  jupyter:
+    image: jupyter/scipy-notebook:latest
+    container_name: jupyter
+    ports:
+      - "8888:8888"
+    environment:
+      - JUPYTER_TOKEN=ai-lab
+      - JUPYTER_ENABLE_LAB=yes
+    volumes:
+      - ./notebooks:/home/jovyan/work
+    command: >
+      bash -c "pip install --quiet --no-deps qdrant-client openai requests &&
+      start-notebook.sh --NotebookApp.token=ai-lab --ServerApp.allow_origin='*'"
+    restart: unless-stopped
+
+volumes:
+  ollama_data:
+  open_webui_data:
+  qdrant_data:
+  postgres_data:
+  n8n_data:
